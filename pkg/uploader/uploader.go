@@ -51,6 +51,7 @@ func saveAndDisplayResults(requestResultc <-chan RequestResult, knownHashes map[
 		}
 
 		if result.StatusCode >= 300 {
+			someFailedUploads = true
 			fmt.Printf("\nFAILURE (%v) %q: %+v\n", result.StatusCode, result.RequestData.Description, result.ResponseData.Errors)
 			continue
 		}
