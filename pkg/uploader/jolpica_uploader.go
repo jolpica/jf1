@@ -101,16 +101,21 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 	}
 
 	reqSem <- struct{}{}
-	resp, err := client.Do(request)
+	rsp, err := client.Do(request)
 	<-reqSem
 
 	if err != nil {
 		requestResult = RequestResult{Err: fmt.Errorf("error sending request (%s): %v", processedDir.Description(), err)}
 		return
 	}
-	defer resp.Body.Close()
+	defer rsp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	if rsp.StatusCode >= 500 {
+		requestResult = RequestResult{Err: fmt.Errorf("received non-200 response code (%d) (%s)", rsp.StatusCode, processedDir.Description())}
+		return
+	}
+
+	body, err := io.ReadAll(rsp.Body)
 	if err != nil {
 		requestResult = RequestResult{Err: fmt.Errorf("error decoding response (%s): %v", processedDir.Description(), err)}
 		return
@@ -124,7 +129,7 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 
 	requestResult = RequestResult{
 		ProcessedDir: *processedDir,
-		StatusCode:   resp.StatusCode,
+		StatusCode:   rsp.StatusCode,
 		RequestData:  payload,
 		ResponseData: respData,
 	}

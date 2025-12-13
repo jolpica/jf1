@@ -49,7 +49,7 @@ func init() {
 	rootCmd.PersistentFlags().BoolP("verbose", "v", false, "increase the verbosity of output")
 	viper.BindPFlag("upload.verbose", rootCmd.PersistentFlags().Lookup("verbose"))
 
-	rootCmd.PersistentFlags().StringP("base-url", "u", "https://localhost:8000", "base url for jolpica-f1 api requests")
+	rootCmd.PersistentFlags().StringP("base-url", "u", "http://localhost:8000", "base url for jolpica-f1 api requests")
 	viper.BindPFlag("upload.base-url", rootCmd.PersistentFlags().Lookup("base-url"))
 
 	rootCmd.AddCommand(upload.NewUploadCmd())
