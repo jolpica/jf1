@@ -18,15 +18,55 @@ const (
 	maxRateLimitDelay     = 2 * time.Minute
 )
 
-// waitForRetry pauses before retrying a rate limited request. It is a variable so tests can skip the wait.
-var waitForRetry = func(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
+// now and waitUntil are variables so tests can replace the clock and skip the wait.
+var now = time.Now
+
+var waitUntil = func(ctx context.Context, deadline time.Time) error {
+	timer := time.NewTimer(deadline.Sub(now()))
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// rateLimitGate pauses every request after any one of them is rate limited.
+// The API's rate limit applies to the whole client, so once one request gets a 429
+// the others would only get their own 429s until Retry-After has passed.
+type rateLimitGate struct {
+	mu        sync.Mutex
+	notBefore time.Time
+}
+
+func (g *rateLimitGate) isOpen() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !now().Before(g.notBefore)
+}
+
+// wait blocks until no rate limit pause is active, including pauses that start while waiting.
+func (g *rateLimitGate) wait(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		notBefore := g.notBefore
+		g.mu.Unlock()
+		if !now().Before(notBefore) {
+			return nil
+		}
+		if err := waitUntil(ctx, notBefore); err != nil {
+			return err
+		}
+	}
+}
+
+// pause stops requests for delay, unless a longer pause is already active.
+func (g *rateLimitGate) pause(delay time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if retryAt := now().Add(delay); retryAt.After(g.notBefore) {
+		g.notBefore = retryAt
 	}
 }
 
@@ -45,6 +85,7 @@ func sendDataLoadRequests(ctx context.Context, dirLoadResultc <-chan DirectoryLo
 
 	maxConcurrentRequests := config.MaxConcurrentRequests
 	reqSem := make(chan struct{}, maxConcurrentRequests)
+	gate := &rateLimitGate{}
 
 	go func() {
 		var wg sync.WaitGroup
@@ -71,7 +112,7 @@ func sendDataLoadRequests(ctx context.Context, dirLoadResultc <-chan DirectoryLo
 					}
 					return
 				}
-				makeDataLoadRequest(ctx, requestResultc, reqSem, client, result.Result, config, token)
+				makeDataLoadRequest(ctx, requestResultc, reqSem, gate, client, result.Result, config, token)
 			}(result)
 		}
 	}()
@@ -99,7 +140,7 @@ type JolpicaUploadResponsePerModelPayload struct {
 	Updated      []int `json:"updated"`
 }
 
-func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult, reqSem chan struct{}, client *http.Client, processedDir *ProcessedDirectory, config UploadConfig, token string) {
+func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult, reqSem chan struct{}, gate *rateLimitGate, client *http.Client, processedDir *ProcessedDirectory, config UploadConfig, token string) {
 	var requestResult RequestResult
 	defer func() {
 		select {
@@ -123,8 +164,17 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 			return
 		}
 
-		reqSem <- struct{}{}
+		if err := acquireRequestSlot(ctx, reqSem, gate); err != nil {
+			requestResult = RequestResult{Err: fmt.Errorf("stopped waiting for rate limit to clear (%s): %v", processedDir.Description(), err)}
+			return
+		}
 		rsp, err = client.Do(request)
+		var delay time.Duration
+		if err == nil && rsp.StatusCode == http.StatusTooManyRequests {
+			// Pause before releasing the slot, so a request queued for it sees the pause.
+			delay = rateLimitDelay(rsp.Header.Get("Retry-After"))
+			gate.pause(delay)
+		}
 		<-reqSem
 
 		if err != nil {
@@ -141,13 +191,7 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 			requestResult = RequestResult{Err: fmt.Errorf("rate limited (429) after %d retries (%s)", maxRateLimitRetries, processedDir.Description())}
 			return
 		}
-
-		delay := rateLimitDelay(rsp.Header.Get("Retry-After"))
-		fmt.Printf("Rate limited (429), retrying in %v (%s)\n", delay, processedDir.Description())
-		if err := waitForRetry(ctx, delay); err != nil {
-			requestResult = RequestResult{Err: fmt.Errorf("stopped waiting to retry rate limited request (%s): %v", processedDir.Description(), err)}
-			return
-		}
+		fmt.Printf("Rate limited (429), pausing all requests for %v (%s)\n", delay, processedDir.Description())
 	}
 	defer rsp.Body.Close()
 
@@ -173,6 +217,26 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 		StatusCode:   rsp.StatusCode,
 		RequestData:  payload,
 		ResponseData: respData,
+	}
+}
+
+// acquireRequestSlot waits for any rate limit pause to end, then takes a slot in reqSem.
+// The slot is not held while waiting, and the pause is checked again once the slot is
+// taken, because another request may have been rate limited in the meantime.
+func acquireRequestSlot(ctx context.Context, reqSem chan struct{}, gate *rateLimitGate) error {
+	for {
+		if err := gate.wait(ctx); err != nil {
+			return err
+		}
+		select {
+		case reqSem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if gate.isOpen() {
+			return nil
+		}
+		<-reqSem
 	}
 }
 
@@ -202,7 +266,7 @@ func rateLimitDelay(retryAfter string) time.Duration {
 	if seconds, err := strconv.Atoi(retryAfter); err == nil {
 		delay = time.Duration(seconds) * time.Second
 	} else if retryAt, err := http.ParseTime(retryAfter); err == nil {
-		delay = time.Until(retryAt)
+		delay = retryAt.Sub(now())
 	}
 	return min(max(delay, time.Second), maxRateLimitDelay)
 }
