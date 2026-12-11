@@ -7,8 +7,28 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
+	"time"
 )
+
+const (
+	maxRateLimitRetries   = 10
+	defaultRateLimitDelay = 10 * time.Second
+	maxRateLimitDelay     = 2 * time.Minute
+)
+
+// waitForRetry pauses before retrying a rate limited request. It is a variable so tests can skip the wait.
+var waitForRetry = func(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 type RequestResult struct {
 	StatusCode   int
@@ -94,19 +114,40 @@ func makeDataLoadRequest(ctx context.Context, requestResultc chan RequestResult,
 		Data:        processedDir.Data,
 	}
 
-	request, err := createJolpicaHttpRequest(payload, config, token)
-	if err != nil {
-		requestResult = RequestResult{Err: fmt.Errorf("error generating request (%s): %v", processedDir.Description(), err)}
-		return
-	}
+	var rsp *http.Response
+	for attempt := 0; ; attempt++ {
+		// The request body is consumed by each send, so build a fresh request per attempt.
+		request, err := createJolpicaHttpRequest(payload, config, token)
+		if err != nil {
+			requestResult = RequestResult{Err: fmt.Errorf("error generating request (%s): %v", processedDir.Description(), err)}
+			return
+		}
 
-	reqSem <- struct{}{}
-	rsp, err := client.Do(request)
-	<-reqSem
+		reqSem <- struct{}{}
+		rsp, err = client.Do(request)
+		<-reqSem
 
-	if err != nil {
-		requestResult = RequestResult{Err: fmt.Errorf("error sending request (%s): %v", processedDir.Description(), err)}
-		return
+		if err != nil {
+			requestResult = RequestResult{Err: fmt.Errorf("error sending request (%s): %v", processedDir.Description(), err)}
+			return
+		}
+		if rsp.StatusCode != http.StatusTooManyRequests {
+			break
+		}
+
+		io.Copy(io.Discard, rsp.Body)
+		rsp.Body.Close()
+		if attempt >= maxRateLimitRetries {
+			requestResult = RequestResult{Err: fmt.Errorf("rate limited (429) after %d retries (%s)", maxRateLimitRetries, processedDir.Description())}
+			return
+		}
+
+		delay := rateLimitDelay(rsp.Header.Get("Retry-After"))
+		fmt.Printf("Rate limited (429), retrying in %v (%s)\n", delay, processedDir.Description())
+		if err := waitForRetry(ctx, delay); err != nil {
+			requestResult = RequestResult{Err: fmt.Errorf("stopped waiting to retry rate limited request (%s): %v", processedDir.Description(), err)}
+			return
+		}
 	}
 	defer rsp.Body.Close()
 
@@ -152,4 +193,16 @@ func createJolpicaHttpRequest(payload JolpicaUploadRequestPayload, config Upload
 		"Content-Type":  []string{"application/json"},
 	}
 	return request, nil
+}
+
+// rateLimitDelay reads a Retry-After header value, given either in seconds or as an HTTP date.
+// Missing or invalid values use defaultRateLimitDelay, and the result is kept between 1s and maxRateLimitDelay.
+func rateLimitDelay(retryAfter string) time.Duration {
+	delay := defaultRateLimitDelay
+	if seconds, err := strconv.Atoi(retryAfter); err == nil {
+		delay = time.Duration(seconds) * time.Second
+	} else if retryAt, err := http.ParseTime(retryAfter); err == nil {
+		delay = time.Until(retryAt)
+	}
+	return min(max(delay, time.Second), maxRateLimitDelay)
 }
