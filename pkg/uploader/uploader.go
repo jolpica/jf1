@@ -16,6 +16,7 @@ type UploadConfig struct {
 
 	UploadedFile       string `mapstructure:"uploaded-file"`
 	OnlyUpdateUploaded bool   `mapstructure:"only-update-uploaded"`
+	SummaryFile        string `mapstructure:"summary-file"`
 }
 
 func RunUploader(dirPaths []string, config UploadConfig, token string) error {
@@ -43,7 +44,9 @@ func saveAndDisplayResults(requestResultc <-chan RequestResult, knownHashes map[
 	maps.Copy(newHashes, knownHashes)
 	someSuccessfulUploads := false
 	someFailedUploads := false
+	var results []RequestResult
 	for result := range requestResultc {
+		results = append(results, result)
 		if result.Err != nil {
 			someFailedUploads = true
 			fmt.Printf("\nFailed to make a request for %s: %v\n", result.ProcessedDir.SourceDirPath, result.Err)
@@ -67,6 +70,12 @@ func saveAndDisplayResults(requestResultc <-chan RequestResult, knownHashes map[
 		maps.Copy(newHashes, result.ProcessedDir.FileChecksums)
 	}
 	fmt.Println()
+
+	if config.SummaryFile != "" {
+		if err := writeSummaryFile(config.SummaryFile, results, config.DryRun); err != nil {
+			return fmt.Errorf("failed to write summary file: %w", err)
+		}
+	}
 
 	if config.DryRun {
 		fmt.Println("Skipped saving scanned files as dry-run is enabled")
