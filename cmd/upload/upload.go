@@ -33,6 +33,9 @@ func NewUploadCmd() *cobra.Command {
 	cmd.Flags().Bool("only-update-uploaded", false, "only update the contents of uploaded-file, do not make any requests")
 	viper.BindPFlag("upload.only-update-uploaded", cmd.Flags().Lookup("only-update-uploaded"))
 
+	cmd.Flags().String("summary-file", "", "write a markdown table of the results to this file")
+	viper.BindPFlag("upload.summary-file", cmd.Flags().Lookup("summary-file"))
+
 	cmd.Flags().IntP("max-concurrent-requests", "m", 3, "maximum number of requests to jolpica-f1 at once")
 	viper.BindPFlag("upload.max-concurrent-requests", cmd.Flags().Lookup("max-concurrent-requests"))
 
